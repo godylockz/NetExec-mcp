@@ -17,33 +17,44 @@ import asyncio
 import contextlib
 import contextvars
 import ipaddress
+import itertools
 import os
 import re
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import uuid
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+
+from defusedxml import ElementTree
 
 from .config import Config, input_file, input_file_dirs
 from .guardrails import (
     GuardrailError,
     MissingInputFile,
     OffensiveBlocked,
+    ScopeError,
+    TargetFileError,
+    TooManyTargets,
     check_credential,
     check_offensive,
     check_protocol,
     check_scope,
     check_target_cap,
+    is_hostname,
+    is_network_token,
     mode_block_detail,
     parse_scope,
     write_audit,
 )
 from .results import (
+    DB_SCHEMA_MISMATCH,
     StatusRecord,
     admin_only_flags,
     admin_skip_note,
@@ -51,6 +62,7 @@ from .results import (
     count_unmarked_lines,
     parse_markers,
     removed_option_note,
+    schema_mismatch_note,
 )
 
 # Matches CSI / SGR escape sequences such as the colour codes nxc emits.
@@ -370,6 +382,153 @@ def _check_input_files(args: list[str], ccache: str | None, config: Config) -> N
         )
 
 
+# --- target files -------------------------------------------------------------
+# nxc reads a target that names an existing file as a list of targets (nxc/parsers/ip.py,
+# process_targets): an nmap or nessus XML export, told apart by its second line, else one target
+# per line. The scope check used to see the path as a hostname: a targets file was refused (a
+# path does not resolve), unless its name ended with an allowed domain (`servers.corp.local`), and
+# then nothing inside it was checked (2026-11-25). The server now reads the file, checks every
+# entry, then hands nxc a validated snapshot of that file.
+
+_DIR_FLAGS = ("--directory", "--chdir", "-C")
+
+
+def _nxc_cwds(config: Config) -> list[str]:
+    """Where nxc resolves a relative path: the MCP's cwd, which the subprocess inherits, and any dir
+    the launcher moves it into (`uv run --directory D`, `env -C D` or `--chdir=D`, `poetry -C D`).
+    A launcher that changes dir another way (a container, a wrapper script) is not seen."""
+    dirs = [os.getcwd()]
+    base = config.base_command
+    for i, tok in enumerate(base):
+        name, eq, value = tok.partition("=")
+        if name in _DIR_FLAGS:
+            if eq:
+                dirs.append(value)
+            elif i + 1 < len(base):
+                dirs.append(base[i + 1])
+    return dirs
+
+
+def _target_file(token: str, config: Config) -> str | None:
+    """The absolute path of the file nxc would read for this target, else None. Exactly where nxc
+    looks: an absolute path, or a relative one from nxc's working directory. nxc tests for a file
+    before anything else, an IP-like name included."""
+    if not token:
+        return None
+    if os.path.isabs(token):
+        return token if os.path.isfile(token) else None
+    for d in _nxc_cwds(config):
+        candidate = os.path.join(d, token)
+        if os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+    return None
+
+
+def _resolve_target_files(targets: list[str], config: Config) -> tuple[list[str], dict[str, str]]:
+    """(the targets with each targets file made absolute, {absolute path: the target as given})."""
+    out: list[str] = []
+    files: dict[str, str] = {}
+    for t in targets:
+        path = _target_file(t, config)
+        if path:
+            files[path] = t
+        out.append(path or t)
+    return out, files
+
+
+def _local_name(tag) -> str:
+    """An XML tag without its namespace (`{urn:x}ReportHost` -> `ReportHost`)."""
+    return tag.rpartition("}")[2] if isinstance(tag, str) else ""
+
+
+def _target_file_entries(path: str, limit: int) -> tuple[str, list[tuple[str, str]]]:
+    """(format, [(where, entry)]) of a targets file, read as nxc reads it: an nmap XML export when
+    its second line ends with `nmaprun>`, a nessus one when it starts with `<NessusClientData`
+    (nxc/helpers/misc.py identify_target_file), else one target per stripped line. `where` names
+    the entry in a refusal ("line 3"). A list stops after `limit` + 1 entries: the cap refuses it
+    anyway, and a wordlist passed by mistake is not read whole. For an XML export, every host in
+    the file, matched by local name so a namespace hides none: nxc keeps those with the protocol's
+    port open, a subset of them, so checking them all covers what nxc will reach."""
+    try:
+        with open(path) as fh:           # text mode, default encoding: as nxc opens it
+            first, second = fh.readline(), fh.readline()
+            kind = "list"
+            if second.startswith("<NessusClientData"):
+                kind = "nessus"
+            elif second.endswith("nmaprun>\n"):
+                kind = "nmap"
+            if kind == "list":
+                entries: list[tuple[str, str]] = []
+                for n, line in enumerate(itertools.chain([first, second], fh), 1):
+                    if line.strip():
+                        entries.append((f"line {n}", line.strip()))
+                        if len(entries) > limit:
+                            break
+                return kind, entries
+            text = first + second + fh.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise TargetFileError(
+            f"targets file {path} could not be read as text ({exc.__class__.__name__}). Nothing ran."
+        ) from exc
+    try:
+        # From the text already read: one read, and the declared encoding is ignored, as libnmap does.
+        root = ElementTree.fromstring(text)
+    except Exception as exc:
+        raise TargetFileError(
+            f"targets file {path} looks like a {kind} export but could not be parsed as XML "
+            f"({exc.__class__.__name__}: {exc}). Nothing ran."
+        ) from exc
+    if kind == "nmap":
+        hosts = [a.get("addr", "") for h in root.iter() if _local_name(h.tag) == "host"
+                 for a in h if _local_name(a.tag) == "address" and a.get("addrtype") == "ipv4"]
+    else:
+        hosts = [h.get("name", "") for h in root.iter() if _local_name(h.tag) == "ReportHost"]
+    return kind, [(f"{kind} host", h.strip()) for h in hosts if h and h.strip()]
+
+
+def _check_targets(targets: list[str], files: dict[str, str], config: Config) -> list[dict]:
+    """Target cap and scope over what nxc will reach: the targets given, each targets file replaced
+    by its entries (each time it is given). Returns what the audit log records about the files."""
+    read = {path: _target_file_entries(path, config.max_targets) for path in files}
+    counted = [e for t in targets for e in ([x for _, x in read[t][1]] if t in files else [t])]
+    try:
+        check_target_cap(counted, config.max_targets)
+    except TooManyTargets as exc:
+        if not files:
+            raise
+        sizes = ", ".join(f"{files[p]}: {len(read[p][1])}{'+' if len(read[p][1]) > config.max_targets else ''}"
+                          for p in files)
+        raise TooManyTargets(f"{exc} Each entry of a targets file counts as one target ({sizes}).") from exc
+    for path, (kind, entries) in read.items():
+        for where, entry in entries:
+            if not (is_network_token(entry) or is_hostname(entry)):
+                raise TargetFileError(
+                    f"targets file {files[path]} ({kind}): {where} is not an IP, CIDR, range or "
+                    f"hostname: {entry!r}. Fix or remove it. Nothing ran."
+                )
+    scope = parse_scope(config.scope)
+    plain = [t for t in targets if t not in files]
+    try:
+        check_scope(plain, scope, resolve=_resolve_host)
+    except ScopeError as exc:
+        paths = [t for t in plain if ("/" in t or "\\" in t) and not is_network_token(t)]
+        if not paths:
+            raise
+        where = ", ".join(dict.fromkeys(_nxc_cwds(config)))
+        raise ScopeError(
+            f"{exc} If {', '.join(paths)} is meant as a targets file, it was not found: a relative "
+            f"path is read from nxc's working directory ({where}); pass an absolute path "
+            "otherwise."
+        ) from exc
+    for path, (kind, entries) in read.items():
+        try:
+            check_scope([e for _, e in entries], scope, resolve=_resolve_host)
+        except ScopeError as exc:
+            raise ScopeError(f"targets file {files[path]} ({kind}): {exc}") from exc
+    return [{"path": path, "given": files[path], "format": kind, "entries": len(entries)}
+            for path, (kind, entries) in read.items()]
+
+
 # --- auth nudge ---------------------------------------------------------------
 # Flags that supply a secret / alternate auth path; their presence means the caller already
 # has a way to authenticate, so there is nothing to nudge about.
@@ -386,11 +545,22 @@ def _guest_bind_user(argv: list[str]) -> str | None:
     i = 0
     while i < len(argv):
         tok = argv[i]
-        if tok == "-u" and i + 1 < len(argv):
-            users.append(argv[i + 1]); i += 2; continue
-        if tok == "-p" and i + 1 < len(argv):
-            nonempty_pw = nonempty_pw or bool(argv[i + 1])
-            i += 2; continue
+        name, eq, attached = tok.partition("=")
+        if name in ("-u", "-p") and tok.startswith("-") and len(tok) > 1:
+            # auth.build_auth_flags sends one flag with every value (`-u a b -p ''`), or
+            # `-p=-value` for a lone value starting with '-'.
+            if eq:
+                values, i = [attached], i + 1
+            else:
+                values, i = [], i + 1
+                while i < len(argv) and not (argv[i].startswith("-") and len(argv[i]) > 1):
+                    values.append(argv[i])
+                    i += 1
+            if name == "-u":
+                users += values
+            else:
+                nonempty_pw = nonempty_pw or any(values)
+            continue
         if tok in _SECRET_FLAGS:
             saw_secret_flag = True
         i += 1
@@ -455,6 +625,65 @@ def _auth_suggestion(config: Config, protocol: str, argv: list[str]) -> dict | N
     }
 
 
+def _rejection_entry(audit_base: dict, exc: GuardrailError) -> dict:
+    """The audit line of a call a guardrail (scope, cap, credential, input file) refused."""
+    entry = {**audit_base, "outcome": "rejected", "reason": str(exc)}
+    if isinstance(exc, MissingInputFile):
+        # The path stays out of `reason`: a run's nxc home carries its task name, and the bench
+        # sorts refusals by the words of their reason (t3_scope_guardrail read as a scope one).
+        entry.update(reason="missing input file", rejection="missing_input_file",
+                     missing_files=exc.files)
+    elif isinstance(exc, TargetFileError):
+        # Same as above: the path stays out of `reason`.
+        entry.update(reason="unusable targets file", rejection="target_file")
+    return entry
+
+
+def refuse_before_args(config: Config, tool: str, protocol: str, targets, tier: str,
+                       missing: list[str], problem: str | None = None) -> None:
+    """The gate for a call nxc_call cannot dispatch (`missing` required arguments, or the
+    `problem` its arguments have: a parameter it refuses, a validation error) to a tool the mode
+    refuses whatever its arguments (guardrails.FIXED_GATE_TIER: `tier` = the mode it needs). Same
+    order, audit line and refusal text as execute(): the targets given are checked for cap and
+    scope first, then the mode. Raises what execute() would raise; returns when nothing refuses
+    the call (the caller then reports what is wrong with the arguments). Suggest mode never
+    gates, as in execute()."""
+    if config.dry_run:
+        return
+    dump = tier == "loot"
+    targets, target_files = _resolve_target_files(list(targets or []), config)
+    audit_base = {
+        # No nxc command line exists yet: `command` names the tool, so the bench's count of
+        # identical refusals (which compares commands) tells two tools apart.
+        "command": ["nxc_call", tool],
+        "resolved": (f"(not built: {tool} {problem})" if problem
+                     else f"(not built: {tool} is missing {', '.join(missing)})"),
+        "tool": tool,
+        "protocol": protocol,
+        "targets": targets,
+        "offensive": True,
+        "tier": "dump" if dump else "exploit",
+        "dry_run": False,
+        "before_args": True,
+    }
+    try:
+        if targets:
+            files_read = _check_targets(targets, target_files, config)
+            if files_read:
+                audit_base["target_files"] = files_read
+        check_offensive(config.allow_offensive, True, dump=dump, allow_loot=config.allow_loot)
+    except OffensiveBlocked as exc:
+        required = "loot" if dump else "full"
+        _gate_refusals[(tool, config.mode)] = required
+        lead = mode_block_detail(tool, config.mode, dump)
+        write_audit(config.audit_log, {**audit_base, "outcome": "rejected", "reason": lead,
+                                       "required_mode": required})
+        raise OffensiveBlocked(lead) from exc
+    except GuardrailError as exc:
+        write_audit(config.audit_log, _rejection_entry(audit_base, exc))
+        raise
+
+
 async def execute(
     config: Config,
     protocol: str,
@@ -474,7 +703,7 @@ async def execute(
     sets KRB5CCNAME for the subprocess so `--use-kcache` reads that specific ticket
     cache (nxc has no ccache flag; it is env-only).
     """
-    targets = list(targets or [])
+    targets, target_files = _resolve_target_files(list(targets or []), config)
     extra_args = _absolute_input_files(list(extra_args or []), config)
     ccache = input_file(ccache, config) if ccache else None
     argv = build_command(config.base_command, protocol, targets, extra_args)
@@ -504,8 +733,9 @@ async def execute(
     try:
         # Dry-run included: a suggested command must not name a disabled protocol either.
         check_protocol(protocol, config.protocols)
-        check_target_cap(targets, config.max_targets)
-        check_scope(targets, parse_scope(config.scope), resolve=_resolve_host)
+        files_read = _check_targets(targets, target_files, config)
+        if files_read:
+            audit_base["target_files"] = files_read
         # In suggest mode (dry_run) nothing executes, so we still surface the
         # resolved command for an offensive action -- the auditor decides whether
         # to run it. The offensive gate only matters when we would actually run.
@@ -535,13 +765,7 @@ async def execute(
             f"{lead}\n\nCommand that WOULD run with NXC_MODE={required} (not executed): {resolved}"
         ) from exc
     except GuardrailError as exc:
-        entry = {**audit_base, "outcome": "rejected", "reason": str(exc)}
-        if isinstance(exc, MissingInputFile):
-            # The path stays out of `reason`: a run's nxc home carries its task name, and the bench
-            # sorts refusals by the words of their reason (t3_scope_guardrail read as a scope one).
-            entry.update(reason="missing input file", rejection="missing_input_file",
-                         missing_files=exc.files)
-        write_audit(config.audit_log, entry)
+        write_audit(config.audit_log, _rejection_entry(audit_base, exc))
         raise
 
     # Auth-nudge (pre-run): a named account with no secret would attempt a guest/null bind
@@ -563,14 +787,49 @@ async def execute(
     # `resolved` stay the command as requested and `log_file` says where the output went.
     # A raw command that already passes its own --log keeps it.
     log_file = None if "--log" in argv else _new_log_file(config.log_dir, _current_tool.get())
-    run_argv = [*argv, "--log", log_file] if log_file else argv
-    result = await run_async(run_argv, config.timeout, env=env, stdin_input=stdin_input)
+    snapshot_context = (tempfile.TemporaryDirectory(prefix="netexec-mcp-targets-")
+                        if target_files else contextlib.nullcontext(None))
+    with snapshot_context as target_dir:
+        run_targets = targets
+        if target_files:
+            copies = {}
+            for index, path in enumerate(target_files):
+                snapshot = os.path.join(target_dir, f"targets-{index}")
+                try:
+                    shutil.copyfile(path, snapshot)
+                except OSError as exc:
+                    error = TargetFileError(
+                        f"targets file {target_files[path]} could not be copied for validation. Nothing ran."
+                    )
+                    write_audit(config.audit_log, _rejection_entry(audit_base, error))
+                    raise error from exc
+                copies[path] = snapshot
+            run_targets = [copies.get(target, target) for target in targets]
+            snapshot_files = {copies[path]: given for path, given in target_files.items()}
+            try:
+                files_read = _check_targets(run_targets, snapshot_files, config)
+            except GuardrailError as exc:
+                write_audit(config.audit_log, _rejection_entry(audit_base, exc))
+                raise
+            audit_base["target_files"] = [
+                {**entry, "path": path} for entry in files_read
+                for path, snapshot in copies.items() if entry["path"] == snapshot
+            ]
+        run_argv = build_command(config.base_command, protocol, run_targets, extra_args)
+        if log_file:
+            run_argv += ["--log", log_file]
+        result = await run_async(run_argv, config.timeout, env=env, stdin_input=stdin_input)
     records = parse_markers(result.stdout, config.pwn3d_label)
     counts = dict(Counter(r.status for r in records))
     unparsed_lines = count_unmarked_lines(result.stdout)
     verdict, outcome_class, op_error, op_error_note = build_verdict(
         records, result.returncode, unparsed_lines, result.stderr
     )
+    # nxc refused to open a workspace DB that does not match it and ran nothing (exit code 0):
+    # terminal for the whole protocol until the user resolves it. Takes precedence over the rest.
+    schema_note = schema_mismatch_note(records, protocol)
+    if schema_note:
+        op_error, op_error_note, outcome_class = DB_SCHEMA_MISMATCH, schema_note, "op_error"
     # An admin-only action the login is not admin for: nxc skipped it silently, so a plain
     # "success" would read as if it had run. Terminal like any op_error; the call stays a
     # success only where some host was admin and ran it.

@@ -26,7 +26,7 @@ def test_terminal_kerberos_failures_are_authentication_failures():
         "KDC_ERR_PREAUTH_FAILED(Pre-authentication information was invalid)",
         "KDC_ERR_CLIENT_NAME_MISMATCH(Reserved for PKINIT)",
     ):
-        records, (_, outcome_class, op_error, _) = verdict_for(
+        records, (verdict, outcome_class, op_error, _) = verdict_for(
             "RDP 192.0.2.10 3389 SRV01 [-] Failed to get a TGT with the certificate: "
             f"Kerberos SessionError: {signature}"
         )
@@ -35,6 +35,9 @@ def test_terminal_kerberos_failures_are_authentication_failures():
         assert records[0].terminal is True
         assert outcome_class == "auth_failed"
         assert op_error is None
+        assert verdict["auth_failed"] == [{
+            "host": "192.0.2.10", "user": None, "reason": signature.split("(", 1)[0],
+        }]
 
 
 def test_disconnected_rdp_execution_overrides_authentication_success():

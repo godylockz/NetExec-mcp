@@ -16,6 +16,7 @@ a later, optional addition (PLAN.md open question).
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass
 
 # Full nxc result line: PROTO HOST PORT NAME [marker] message
@@ -232,6 +233,10 @@ def _user_from_message(message: str) -> str | None:
     return frag.split("\\", 1)[1] if "\\" in frag else frag
 
 
+# The status code a failed login line ends with (SMB/MSSQL STATUS_*, Kerberos errors).
+_FAIL_REASON_RE = re.compile(r"\b(?:STATUS_[A-Z_]+|KDC_ERR_[A-Z_]+|KRB_AP_ERR_[A-Z_]+)\b")
+
+
 def build_verdict(records, returncode=None, unparsed_lines=0, stderr=""):
     """Derive one authoritative outcome from the parsed records.
 
@@ -254,7 +259,11 @@ def build_verdict(records, returncode=None, unparsed_lines=0, stderr=""):
         if r.marker in ("-", "!") and (
             _is_auth_line(r.message) or r.error_class == "auth_error"
         ):
-            auth_failed.append({"host": r.host, "user": _user_from_message(r.message)})
+            failed = {"host": r.host, "user": _user_from_message(r.message)}
+            codes = _FAIL_REASON_RE.findall(r.message)
+            if codes:             # e.g. STATUS_ACCOUNT_LOCKED_OUT: was only in records[].message
+                failed["reason"] = codes[-1]     # the last one: a secret may contain STATUS_x
+            auth_failed.append(failed)
         if r.terminal:
             errors.append({
                 "host": r.host, "error_class": r.error_class, "message": r.message,
@@ -377,6 +386,41 @@ def removed_option_note(records, unparsed_lines: int) -> str | None:
             "and the same call will keep returning nothing: use what nxc names instead.")
 
 
+# nxc checks every table of the protocol's workspace DB against its own schema before any
+# network work (nxc/database.py reflect_table): on a mismatch it prints this line and three
+# more (`[-]`, no host prefix), then sys.exit() -> return code 0, nothing sent. Its wording is
+# stable since nxc 80d2f4b6 (2025-11-12).
+_SCHEMA_MISMATCH_RE = re.compile(
+    r"Schema mismatch detected for table '[^']+' in protocol '(?P<proto>[A-Za-z0-9_]+)'")
+DB_SCHEMA_MISMATCH = "db_schema_mismatch"
+
+
+def schema_mismatch_note(records, protocol: str) -> str | None:
+    """The note for a call nxc refused because the protocol's workspace DB does not match the
+    installed nxc (a DB created by an older nxc: nxc 3999b0ab added `shares.type`; or by a
+    newer one after a downgrade). nxc printed four `[-]` lines and stopped: nothing reached the
+    target, and every call of that protocol fails the same way until the user deals with the
+    DB, so the call is a terminal op_error, not the `ok` of an exit code 0. nxc's own message is
+    passed on as it is. Anchored so a host's output cannot trigger it: a `[-]` line without a
+    host prefix, nxc's exact sentence for THIS protocol, and no line of any host. None
+    otherwise (independent review, 2026-11-27)."""
+    if any(r.host for r in records):
+        return None
+    start = None
+    for i, r in enumerate(records):
+        m = _SCHEMA_MISMATCH_RE.fullmatch(r.message.strip())
+        if (r.marker == "-" and r.host is None and m
+                and m["proto"].lower() == (protocol or "").lower()):
+            start = i
+            break
+    if start is None:
+        return None
+    said = " ".join(r.message.strip() for r in records[start:] if r.marker == "-" and r.host is None)
+    return (f"STOP: nxc refused to run, nothing was sent to the target. nxc says: {said} "
+            f"Every {protocol} call will fail the same way until the user resolves it: tell the "
+            "user nxc's message and stop until they say it is resolved. Retrying will not help.")
+
+
 # Keys whose list value is NOT a dedicated-parser payload, so their presence must not trigger
 # the stdout cap: `command` is the argv, `records` is the cross-tool marker summary.
 _TRIM_EXCLUDE = frozenset({"command", "records"})
@@ -436,6 +480,36 @@ def _is_empty_default(value) -> bool:
     return value is None or value is False or value == ""
 
 
+_RECORD_DROP_IF_EMPTY = ("auth", "error_class", "terminal", "hostname")
+
+
+def _view_records(records: list, hosts) -> list:
+    """`records` as the model sees them (2026-11-24): every record was sent whole next to the
+    parsed fields, so smb_enum_hosts came back ~3x the size of nxc's stdout (records were 33% of
+    everything the bench sent to models in November). Drops (1) a host banner record when the
+    parsed `hosts` list already has that host (parse_smb_hosts carries every banner field,
+    null/guest auth and NTLM included: 1,553 banner records of the bench runs rebuilt, 0 field
+    lost), (2) `protocol`/`port` when they are the call's usual pair (a module label such as
+    ENUM_LINKS, or LDAPS on 636, differs and stays), (3) fields at their default. Login lines
+    stay: they carry the secret that worked in a spray. Non-dict records pass through."""
+    pairs = Counter((r.get("protocol"), r.get("port")) for r in records if isinstance(r, dict))
+    usual = pairs.most_common(1)[0][0] if pairs else None
+    banner_hosts = {h.get("host") for h in hosts if isinstance(h, dict)} if isinstance(hosts, list) else set()
+    out = []
+    for r in records:
+        if not isinstance(r, dict):
+            out.append(r)
+            continue
+        if (banner_hosts and r.get("marker") == "*" and r.get("host") in banner_hosts
+                and "(name:" in str(r.get("message", ""))):
+            continue
+        same_pair = (r.get("protocol"), r.get("port")) == usual
+        out.append({k: v for k, v in r.items()
+                    if not (same_pair and k in ("protocol", "port"))
+                    and not (k in _RECORD_DROP_IF_EMPTY and _is_empty_default(v))})
+    return out
+
+
 def model_view(payload: dict) -> dict:
     """The MODEL-FACING form of a tool result dict (applied by the server's view middleware).
 
@@ -455,6 +529,8 @@ def model_view(payload: dict) -> dict:
             if not (k == "command" and "resolved" in out)
             and not (k in _VIEW_DROP_IF_EMPTY and _is_empty_default(v))
         }
+        if isinstance(out.get("records"), list):
+            out["records"] = _view_records(out["records"], out.get("hosts"))
         head = [k for k in _VIEW_HEAD if k in out]
         tail = [k for k in _VIEW_TAIL if k in out]
         edges = set(head) | set(tail)
@@ -466,6 +542,25 @@ def model_view(payload: dict) -> dict:
 # The access labels nxc's --shares prints, comma-joined (nxc/protocols/smb.py).
 _SHARE_PERM = r"(?:READ|WRITE(?: \((?:SUBDIR|ACL)\))?|UNKNOWN \(try '--no-smbv1'\))"
 _SHARE_PERMS_RE = re.compile(rf"{_SHARE_PERM}(?:,{_SHARE_PERM})*(?= |$)")
+# The share types nxc prints in its Type column since 3999b0ab (PR #1531, SMB_SHARE_TYPES in
+# nxc/protocols/smb.py): the base type, UNKNOWN for any other, ",TEMPORARY" for a temporary share.
+_SHARE_TYPE = (r"(?:DISKTREE|PRINTQ|DEVICE|IPC|CLUSTER_FS|CLUSTER_SOFS|CLUSTER_DFS|UNKNOWN)"
+               r"(?:,TEMPORARY)?")
+# The header row of the table, right after the host prefix: `{'Share':<15} {'Permissions':<22}
+# {'Remark'}`, or with a Type column since nxc 3999b0ab. Anchored there and in this order: the
+# words anywhere in the line made a remark ("Permissions are set per Share, see Remark") a header
+# with negative column widths (IndexError, the whole call lost) and a host column holding "Share"
+# (`-k FileShare01.corp.local`) shift every name (independent review, 2026-11-27).
+_SHARES_HEADER_RE = re.compile(
+    r"(?P<share>Share) {2,}(?P<perm>Permissions) {2,}(?:(?P<type>Type) {2,})?(?P<remark>Remark)$")
+# The separator row under it (----- ----------- [----] ------), also when a capped output cut it
+# ("-----           --"), but not a share named "-backup": only dashes and spaces.
+_SHARES_SEPARATOR_RE = re.compile(r"-[- ]*")
+# What follows the name in a row of that table: permissions (or none), Type, Remark.
+_SHARE_TYPED_REST_RE = re.compile(
+    rf"(?P<perms>{_SHARE_PERM}(?:,{_SHARE_PERM})*)?(?P<gap> +)(?P<type>{_SHARE_TYPE})(?= |$)"
+    r" *(?P<remark>.*)$"
+)
 
 
 def _share_row(row: str, name_w: int, perm_w: int) -> tuple[str, str, str]:
@@ -496,6 +591,43 @@ def _share_row(row: str, name_w: int, perm_w: int) -> tuple[str, str, str]:
     return row[:end].strip(), perms, remark
 
 
+def _share_row_typed(row: str, name_w: int, perm_w: int, type_w: int) -> tuple[str, str, str, str]:
+    """Split one row of the `--shares` table with a Type column (nxc 3999b0ab on,
+    ``{name:<15} {perms:<15} {type:<10} {remark}``) into (share, permissions, type, remark).
+
+    nxc prints a type from a closed set, so it anchors the row: the name ends at a space, from
+    the end of its column on, followed by permissions nxc prints (or none) and then a type,
+    separated by exactly the padding nxc puts there (``max(perm_w - len(perms), 0) + 1``
+    spaces, the whole column plus one when there are no permissions). The exact gap keeps a long
+    name ending in a permission word ("Accounting Dept READ", no access) from lending it its
+    last word. A name, permissions or type longer than its column pushes the rest of the row to
+    the right, which this follows. Only the split points that layout allows are tried in each
+    run of spaces (its first space from the name's column on, its last one, and the one that
+    leaves an empty permissions column before the type), so a name made of long runs of spaces
+    stays linear (independent review, 2026-11-27: trying every space was quadratic, 8.9 s for
+    16,000). When nothing fits (a label nxc does not print yet), the header's positions are
+    kept, and the type is then whatever stands in its column, possibly empty."""
+    for run in re.finditer(r" +", row):
+        s, e = run.span()
+        if e <= name_w:
+            continue
+        first = max(s, name_w)
+        for i in sorted({first, e - 1, e - perm_w - 2}):
+            if i < first or i >= e:
+                continue
+            m = _SHARE_TYPED_REST_RE.match(row, i + 1)
+            if not m:
+                continue
+            perms = m["perms"] or ""
+            if len(m["gap"]) != max(perm_w - len(perms), 0) + 1:
+                continue
+            return row[:i].strip(), perms, m["type"], m["remark"].strip()
+    p0 = name_w + 1
+    t0 = p0 + perm_w + 1
+    r0 = t0 + type_w + 1
+    return row[:name_w].strip(), row[p0:t0].strip(), row[t0:r0].strip(), row[r0:].strip()
+
+
 def parse_shares(text: str) -> list[dict]:
     """Parse `nxc smb --shares` output into structured share records.
 
@@ -505,56 +637,74 @@ def parse_shares(text: str) -> list[dict]:
     slice each following data row positionally -- which correctly yields an empty
     permissions list for shares the account can't access (e.g. ``ADMIN$``/``C$``).
 
-    Each record: ``{host, share, permissions: [...], remark}``.
+    Each record: ``{host, share, permissions: [...], remark}``, plus ``type`` (``DISKTREE``,
+    ``IPC``, ``PRINTQ``...) when nxc prints a Type column.
 
     nxc pads the columns (``{name:<15} {perms:<22} {remark}``) but does not cut a longer
     value, which pushes the rest of its row to the right: a share name of 16 characters or
     more came back cut, its permissions made of the end of its name. See
-    :func:`_share_row`.
+    :func:`_share_row`. Since nxc 3999b0ab (PR #1531) the table has a Type column
+    (``{name:<15} {perms:<15} {type:<10} {remark}``): both formats are read, the header says
+    which one (:func:`_share_row_typed`).
     """
     shares: list[dict] = []
-    share_off = perm_off = remark_off = None
+    # One table per host: nxc runs hosts in parallel threads, so another host's lines (its
+    # banner, its own table) can land in the middle of this host's table. A single table state
+    # closed it at the first foreign marker line and lost every row after it (2026-11-24: 12 to
+    # 24% of the rows on 100 simulated hosts; 0 lost with a state per host).
+    # (Share, Permissions, Type or None before nxc 3999b0ab, Remark) offsets.
+    tables: dict[str, tuple[int, int, int | None, int]] = {}
 
     for raw in (text or "").splitlines():
         line = raw.rstrip()
         if not line.strip():
             continue
-
-        if "Share" in line and "Permissions" in line and "Remark" in line:
-            share_off = line.index("Share")
-            perm_off = line.index("Permissions")
-            remark_off = line.index("Remark")
-            continue
-
-        if share_off is None:
-            continue  # not inside a shares table yet
-
-        # A marker line (host banner, auth line, "Enumerated shares") ends the table.
-        if _MARKER_ANYWHERE_RE.search(line):
-            share_off = None
-            continue
-        # The separator row (----- ----------- ------).
-        if line[share_off:].lstrip().startswith("-"):
-            continue
-
         prefix = _PREFIX_RE.match(line)
         if not prefix:
-            share_off = None
+            continue  # progress bar, warnings: not a table row, and not the end of one
+        host = prefix["host"]
+
+        header = _SHARES_HEADER_RE.match(line, prefix.end())
+        if header:
+            tables[host] = (header.start("share"), header.start("perm"),
+                            header.start("type") if header["type"] else None,
+                            header.start("remark"))
+            continue
+        if host not in tables:
+            continue  # not inside a shares table of this host
+        share_off, perm_off, type_off, remark_off = tables[host]
+
+        # A marker line of this host (banner, auth line, "Enumerated shares") ends its table: its
+        # marker follows the prefix. A marker inside a row ("[!] do not delete" as a remark) does
+        # not, or that row and every later one of the host were lost.
+        if _MARKER_ANYWHERE_RE.match(line, prefix.end()):
+            del tables[host]
+            continue
+        # The separator row (----- ----------- ------).
+        if _SHARES_SEPARATOR_RE.fullmatch(line[share_off:].strip()):
             continue
 
-        share, perms, remark = _share_row(
-            line[share_off:], perm_off - share_off - 1, remark_off - perm_off - 1
-        )
+        share_type = None
+        if type_off is None:
+            share, perms, remark = _share_row(
+                line[share_off:], perm_off - share_off - 1, remark_off - perm_off - 1
+            )
+        else:
+            share, perms, share_type, remark = _share_row_typed(
+                line[share_off:], perm_off - share_off - 1, type_off - perm_off - 1,
+                remark_off - type_off - 1,
+            )
         if not share:
             continue
-        shares.append(
-            {
-                "host": prefix["host"],
-                "share": share,
-                "permissions": [p for p in perms.replace(" ", "").split(",") if p],
-                "remark": remark,
-            }
-        )
+        record = {
+            "host": host,
+            "share": share,
+            "permissions": [p for p in perms.replace(" ", "").split(",") if p],
+            "remark": remark,
+        }
+        if type_off is not None:
+            record["type"] = share_type
+        shares.append(record)
     return shares
 
 
@@ -564,31 +714,35 @@ def _parse_columns(text: str, columns: list[tuple[str, str]]) -> list[dict]:
     `columns` is an ordered list of (field_name, header_label). We find the header
     row (the line containing every label), record each label's column offset, then
     slice each following data row positionally -- robust to empty middle columns.
-    Stops a table at a marker line or a row without the PROTO HOST PORT NAME prefix.
+    Each host has its own table: a marker line of that host ends it; lines of other hosts and
+    lines without the PROTO HOST PORT NAME prefix do not.
     """
     fields = [f for f, _ in columns]
     labels = [lbl for _, lbl in columns]
-    offsets: list[int] | None = None
+    # One table per host (see parse_shares): another host's marker line in the middle of this
+    # host's table no longer ends it; a line without the host prefix is skipped, not an end.
+    tables: dict[str, list[int]] = {}
     rows: list[dict] = []
 
     for raw in (text or "").splitlines():
         line = raw.rstrip()
         if not line.strip():
             continue
+        prefix = _PREFIX_RE.match(line)
+        if not prefix:
+            continue
+        host = prefix["host"]
 
         if all(lbl in line for lbl in labels):
-            offsets = [line.index(lbl) for lbl in labels]
+            tables[host] = [line.index(lbl) for lbl in labels]
             continue
+        offsets = tables.get(host)
         if offsets is None:
             continue
         if _MARKER_ANYWHERE_RE.search(line):
-            offsets = None
+            del tables[host]
             continue
         if line[offsets[0]:].lstrip().startswith("-"):  # separator row (----)
-            continue
-        prefix = _PREFIX_RE.match(line)
-        if not prefix:
-            offsets = None
             continue
 
         rec = {"host": prefix["host"]}
@@ -1346,6 +1500,10 @@ def parse_smb_hosts(text: str) -> list[dict]:
             "signing": kv.get("signing"),
             "smbv1": kv.get("smbv1"),
             "is_dc": None if dc_val is None else dc_val.lower() == "true",
+            # printed only when true (or, for NTLM, when false): kept only when printed, so the
+            # banner record can leave the model view without losing them (2026-11-24)
+            **{key: kv[k] for key, k in (("null_auth", "null auth"), ("guest_auth", "guest auth"),
+                                         ("ntlm", "ntlm")) if k in kv},
         })
     return hosts
 
@@ -1466,19 +1624,74 @@ def parse_ldap_query(text: str) -> list[dict]:
 _DASH_ITEM_RE = re.compile(r"^-\s+(?P<item>.+?)\s*$")
 
 
+# nxc d893036f (PR #1540) prints one IMPERSONATE grant per line, `  - <grantee> can impersonate: <target>`,
+# for every grant the session can see (all of them as sysadmin). <target> is a login, `any login` (IMPERSONATE
+# ANY LOGIN) or `principal_id N` (a login the session cannot see). Before, each line held a single name: the
+# GRANTOR of a grant, often `sa`. The first " can impersonate: " splits the line, as nxc's f-string wrote it.
+_IMPERSONATE_GRANT_RE = re.compile(r"^(?P<grantee>.+?) can impersonate: (?P<target>.+)$")
+
+
 def parse_mssql_impersonate(text: str) -> list[dict]:
-    """Parse `nxc mssql -M enum_impersonate` into `{host, principal}` — the logins the
-    current session can impersonate (listed as `  - <user>` under
-    'Users with impersonation rights:')."""
+    """Parse `nxc mssql -M enum_impersonate` into `{host, principal}` rows, listed as `  - <item>`
+    under 'Users with impersonation rights:'. Since nxc d893036f, `principal` is the login that can
+    be impersonated and `grantee` the one that holds the grant (as sysadmin every grant shows, not
+    only the session's own). An older nxc printed one name per grant, taken from its grantor: those
+    rows keep that name as `principal`, with no `grantee` key."""
     rows: list[dict] = []
     for raw in (text or "").splitlines():
         m = _LINE_RE.match(raw.rstrip())
         if not m:
             continue
         item = _DASH_ITEM_RE.match(m["message"].strip())
-        if item:
+        if not item:
+            continue
+        grant = _IMPERSONATE_GRANT_RE.match(item["item"])
+        if grant:
+            rows.append({"host": m["host"], "principal": grant["target"], "grantee": grant["grantee"]})
+        else:
             rows.append({"host": m["host"], "principal": item["item"]})
     return rows
+
+
+_PRINCIPAL_ID_RE = re.compile(r"^principal_id \d+$")
+
+
+def impersonation_next_step(rows: list[dict]) -> str | None:
+    """The mssql_query call that acts as a login the grants of `parse_mssql_impersonate` allow,
+    or None when there is nothing to impersonate by name.
+
+    Agents read a grant and then wrote `EXECUTE AS USER` (a database user, not the login), or
+    impersonated in one call and ran their command in the next: nxc opens a new connection per
+    call, so the impersonation is gone by then. Only rows with a `grantee` (nxc d893036f and
+    later) count: an older nxc printed the grantor, which may not be impersonable. `sa` comes
+    first (`any login` covers it), then the other logins in nxc's order; `principal_id N` has
+    no name to impersonate."""
+    targets: list[str] = []
+    for row in rows:
+        if "grantee" not in row:
+            continue
+        name = row["principal"].strip()
+        if not name or _PRINCIPAL_ID_RE.match(name):
+            continue
+        if name.lower() == "any login":
+            name = "sa"
+        if name.lower() not in (t.lower() for t in targets):
+            targets.append(name)
+    if not targets:
+        return None
+    targets.sort(key=lambda t: t.lower() != "sa")
+    login = targets[0]
+    quoted = login.replace("'", "''")
+    text = (
+        f"To act as {login}: call mssql_query with query=\"EXECUTE AS LOGIN = '{quoted}'; "
+        f"SELECT SYSTEM_USER AS login, IS_SRVROLEMEMBER('sysadmin') AS is_sysadmin; REVERT;\". "
+        f"The impersonation lasts only for that one query: to run other T-SQL as {login}, put it "
+        f"between EXECUTE AS LOGIN and REVERT in the same query. Use EXECUTE AS LOGIN (a server "
+        f"login), not EXECUTE AS USER. mssql_exec runs as your own login: it cannot impersonate."
+    )
+    if len(targets) > 1:
+        text += f" Other logins you can impersonate: {', '.join(targets[1:])}."
+    return text
 
 
 def parse_mssql_links(text: str) -> list[dict]:

@@ -60,7 +60,8 @@ and the server granted a guest/null session. Do not reuse such a credential.
 
 Read the call's top-level **`verdict`** instead of re-triaging records: it carries
 `authenticated` (with `pwned` per host), `guest_only`, `auth_failed`, `ticket_saved`,
-`any_success` and `empty`, and each record now carries an `auth` tag
+`any_success` and `empty` (an `auth_failed` entry carries the `reason` nxc printed, e.g.
+`STATUS_ACCOUNT_LOCKED_OUT`, when there is one), and a login record carries an `auth` tag
 (`pwned`/`guest_fallback`/`valid`). `outcome_class` summarises the call
 (`success`/`guest_only`/`auth_failed`/`op_error`/`benign_empty`/`ok`) — a call is a
 **success when ANY host authenticates**, even if sibling hosts failed, and a
@@ -69,7 +70,9 @@ returncode-0 call with nothing is `benign_empty`, not a failure. When `op_error`
 action such as exec or a SAM/LSA dump, which nxc skips for a login that is not admin, or
 `removed_option`: an option the installed nxc has retired and answers with `[REMOVED]`), retrying
 the same call will not succeed — change the credential/ticket (for `removed_option`, the tool
-or option), don't loop. `stdout` may be capped with
+or option), don't loop. `db_schema_mismatch` is different: nxc refused to run because its
+workspace database does not match it, nothing was sent, and every call of that protocol will
+fail until the user resolves it — tell the user nxc's message and stop. `stdout` may be capped with
 `stdout_truncated:true` when a structured field already carries the parsed data.
 A result lists `outcome_class`/`verdict` first and the raw `stdout` last; `resolved` is
 the command that ran, and fields left at their default (`op_error`, `timed_out`,
@@ -99,7 +102,8 @@ _WORKFLOWS = """# Common workflows
 `nxc_run_module` (ENUMERATION → recon; CREDENTIAL_DUMPING → loot; others need full).
 
 **Reading a result**: `records`/`counts` summarise only the lines nxc tagged `[*]`/`[+]`/
-`[-]`/`[!]`. Findings are often printed untagged, so those fields can read as "nothing
+`[-]`/`[!]` (`counts` counts all of them; `records` leaves out a host banner already in the
+call's `hosts` list, and the fields at their default). Findings are often printed untagged, so those fields can read as "nothing
 found" over a `stdout` full of results. `unparsed_lines` is the count of untagged
 non-empty lines: when it is > 0, the summary is incomplete and `stdout` holds the payload.
 Tools that document a structured list (`shares`, `secrets`, `hashes`, …) have already
@@ -161,7 +165,8 @@ _SAFETY = """# Safety & guardrails
 Enforced in a single choke point before any command runs:
 
 - **Scope allowlist** (`NXC_SCOPE`) — every target must be in scope. **Fail-closed**:
-  targets with no scope configured are rejected.
+  targets with no scope configured are rejected. A target may be a file listing targets
+  (one per line, or an nmap XML export): every entry in it is checked.
 - **Mode gating** (`NXC_MODE`) — credential dumping needs `loot`; state-changing
   actions (exec/write/spray/exploit) need `full`; both refused in `recon`.
 - **Target cap** (`NXC_MAX_TARGETS`) and per-call **timeout** (`NXC_TIMEOUT`).

@@ -41,7 +41,8 @@ from pydantic import Field
 from fastmcp.server.middleware import Middleware
 
 from .config import DEFAULT_PROTOCOLS
-from .executor import _folded_args
+from .executor import _folded_args, refuse_before_args
+from .guardrails import FIXED_GATE_TIER, GuardrailError
 
 # Tools that stay visible in dynamic mode: the meta-tools + the health check.
 DYNAMIC_VISIBLE = frozenset(
@@ -543,10 +544,14 @@ _MODULE_META = frozenset({"nxc_list_modules", "nxc_search_tools", "nxc_run_modul
 _WEAK_MATCH_SCORE = 20.0     # below the lowest legit tool score (~30 for "check antivirus")
 _MODULE_HINT = (
     'For a specific nxc `-M` module (e.g. ms17-010 or spooler on smb, raisechild on ldap): run it with '
-    'nxc_run_module(protocol="<proto>", module="<name>", targets=[...]), or browse with '
-    'nxc_list_modules(protocol="<proto>"). Modules are protocol-specific -- use the protocol on '
-    'the match, not a guess.'
+    'nxc_call(name="nxc_run_module", arguments={"protocol": "<proto>", "module": "<name>", '
+    '"targets": [...]}), or browse with nxc_call(name="nxc_list_modules", arguments={"protocol": '
+    '"<proto>"}). Modules are protocol-specific -- use the protocol on the match, not a guess.'
 )
+# Every call this module writes for the model is an nxc_call: in dynamic mode nxc_run_module and
+# nxc_list_modules are not listed, so a bare `nxc_run_module(...)` taught qwen3-14b to call them by
+# name, which the client refuses before the server sees it (bench A/B 2026-12-03/04: 25 % of the
+# answers carrying the old hint were followed by such a call, against 13 % without).
 
 # Capabilities nxc does not implement. When a query clearly asks for one, say so instead of
 # handing back the nearest read-only tool (the agent otherwise burns calls on enum_ca/relay_list).
@@ -658,6 +663,18 @@ def _coerce_list_arg(value, schema):
     if _list_item_type(schema) == "integer" and "," in text:
         return [part.strip() for part in text.split(",") if part.strip()]
     return [value]
+
+
+def _validation_of(exc: BaseException, entry: "ToolEntry") -> dict | None:
+    """_reformat_validation of a dispatch error, None for a guardrail refusal raised by execute()
+    (scope, mode): its text quotes the command, and a command containing "validation error" was
+    read as a type error, which wrote a second, false audit line (review of 12-05)."""
+    seen, cur = 0, exc
+    while cur is not None and seen < 8:
+        if isinstance(cur, GuardrailError):
+            return None
+        cur, seen = cur.__cause__ or cur.__context__, seen + 1
+    return _reformat_validation(str(exc), entry)
 
 
 def _reformat_validation(err: str, entry: "ToolEntry") -> dict | None:
@@ -863,12 +880,345 @@ def _suggested_call(entry: ToolEntry) -> dict:
         # `targets` is list[str] everywhere, which the model reads as "list of single IPs" and
         # then invents a "subnets not accepted" rule (bughunt/opencode: refused a /24 scope 3x).
         # Spell out that a CIDR/range/hostname is a valid entry so it targets the whole scope.
-        if p == "targets":
-            args[p] = ("<list[str]: IP, CIDR (10.0.0.0/24), range (10.0.0.1-20), or hostname -- "
-                       "a CIDR/range scans every host in it>")
-        else:
-            args[p] = f"<{t}>"
+        args[p] = _placeholder(p, t)
     return {"name": entry.name, "arguments": args}
+
+
+def _placeholder(param: str, typ: str) -> str:
+    if param == "targets":
+        return ("<list[str]: IP, CIDR (10.0.0.0/24), range (10.0.0.1-20), or hostname -- "
+                "a CIDR/range scans every host in it>")
+    return f"<{typ}>"
+
+
+# A value the model copied from a suggested_call without filling it in ("<string>"): treated as
+# absent, so a placeholder never reaches nxc as a command or a filter.
+_PLACEHOLDER_RE = re.compile(r"^\s*<[^<>]+>\s*$")
+
+
+def _is_placeholder(value) -> bool:
+    if isinstance(value, str):
+        return bool(_PLACEHOLDER_RE.match(value))
+    if isinstance(value, list) and value:
+        return all(isinstance(v, str) and _PLACEHOLDER_RE.match(v) for v in value)
+    return False
+
+
+def _absent(value) -> bool:
+    return value is None or value == "" or value == [] or _is_placeholder(value)
+
+
+# Wrong parameter names models send, and the parameter each one means. Applied only when the
+# tool does not take the wrong name and takes the right one, and only in the missing-argument
+# answer (named there, never applied silently). A fixed table on purpose: string similarity
+# maps `host` to kdc_host and `command` to domain on the bench's recorded calls (03/12 review).
+_PARAM_ALIASES: dict[str, tuple[str, ...]] = {
+    "filter": ("ldap_filter",), "search_filter": ("ldap_filter",), "ldapfilter": ("ldap_filter",),
+    "query": ("ldap_filter",),
+    "search_base": ("base_dn",), "base": ("base_dn",), "basedn": ("base_dn",),
+    "cmd": ("command", "query"), "command": ("query",),
+    "target": ("targets",), "host": ("targets",), "hosts": ("targets",), "ip": ("targets",),
+    "username": ("usernames",), "user": ("usernames",), "users": ("usernames",),
+    "password": ("passwords",), "ntlm_hash": ("ntlm_hashes",),
+    "attribute": ("attributes",), "attrs": ("attributes",),
+}
+
+
+def _names(params) -> str:
+    return ", ".join(f"`{p}`" for p in params)
+
+
+def _rebuild_call(entry: ToolEntry, arguments: dict, dropped: dict) -> tuple[dict, dict, list]:
+    """The call's own values, each under the tool's name for it: a wrong name in _PARAM_ALIASES
+    is renamed (filter -> ldap_filter), an unknown key is left out. Returns (call_args, renamed,
+    unknown). Shared by the missing-argument answer and the stray-param refusal, so neither drops
+    a value the model gave under a wrong name (review of 12-05: `base` lost on a refused
+    ldap_query, which would then have searched the whole domain instead of the OU)."""
+    props = (entry.parameters or {}).get("properties") or {}
+    renamed: dict[str, str] = {}
+    unknown: list[str] = []
+    for key in [*arguments, *dropped]:
+        if key in props:
+            continue
+        right = next((r for r in _PARAM_ALIASES.get(key, ()) if r in props
+                      and _absent(arguments.get(r)) and r not in renamed.values()), None)
+        if right:
+            renamed[key] = right
+        elif key in arguments:
+            unknown.append(key)
+    call_args: dict = {}
+    for key, value in {**dropped, **arguments}.items():
+        if key in renamed:
+            call_args[renamed[key]] = value
+        elif key in props and not _absent(value):
+            call_args[key] = value
+    # A list param gets a list, as nxc_call would make it when the call runs (username "hodor"
+    # renamed to usernames is ["hodor"], not "hodor"): the suggested_call matches `signature`.
+    for key, value in call_args.items():
+        if _is_list_param(props.get(key)):
+            call_args[key] = _coerce_list_arg(value, props.get(key))
+    return call_args, renamed, unknown
+
+
+def _rename_notes(entry: ToolEntry, renamed: dict, unknown: list) -> list[str]:
+    parts = [f"`{wrong}` is not a parameter of {entry.name}: it is `{right}`."
+             for wrong, right in renamed.items()]
+    if unknown:
+        parts.append(f"{_names(unknown)} {'is not a parameter' if len(unknown) == 1 else 'are not parameters'} "
+                     f"of {entry.name}: left out below (its parameters are in `signature`).")
+    return parts
+
+
+def _missing_args_reply(entry: ToolEntry, arguments: dict, dropped: dict, missing: list[str],
+                        repeat: int) -> dict:
+    """The answer to a call that lacks required arguments: about THIS call. It names what is
+    missing, the wrong parameter names it used, and hands back the call itself completed (the
+    model's own values kept, every tool parameter inside `arguments`, only what is missing as a
+    placeholder). The old answer was a generic hint and an empty skeleton: in the bench of
+    2026-12-03, qwen re-sent the identical call after it 4 times out of 10."""
+    call_args, renamed, unknown = _rebuild_call(entry, arguments, dropped)
+    sig = _signature(entry)
+    for p in missing:
+        if p not in call_args:
+            call_args[p] = _placeholder(p, sig["required"].get(p, "string"))
+    absent = [p for p in missing if p not in renamed.values()]
+    parts = []
+    if repeat >= 2:
+        parts.append(f"Same error {repeat}x.")
+    if absent:
+        parts.append(f"Your call has no {_names(absent)}, which {entry.name} requires.")
+    parts += _rename_notes(entry, renamed, unknown)
+    parts.append("Send the suggested_call below: it keeps your other values, with every tool "
+                 "parameter inside `arguments`; replace each <...> with a real value.")
+    out = {
+        "error": f"missing required argument(s) for {entry.name!r}: {', '.join(missing)}",
+        "missing": missing,
+        "fix": " ".join(parts),
+        "suggested_call": {"name": entry.name, "arguments": call_args},
+    }
+    if repeat >= 2:
+        out["repeat"] = repeat
+    else:
+        out["signature"] = sig
+    return out
+
+
+# The list form of a common param, on a tool that takes lists instead (smb_spray).
+_PLURAL = {"username": "usernames", "password": "passwords", "ntlm_hash": "ntlm_hashes"}
+
+
+# The texts pydantic reads as False, and as True, for a bool.
+_FALSE_TEXT = frozenset({"", "0", "off", "f", "false", "n", "no"})
+_TRUE_TEXT = frozenset({"1", "on", "t", "true", "y", "yes"})
+
+
+def _flag(v) -> bool:
+    """local_auth as the tool would read it, and True when in doubt. pydantic turns "false" into
+    False, so a model that sends the text is not refused as if it had asked for a local login; it
+    turns "t" and "y" into True, so those are not dropped in silence (review of 12-05: an ldap call
+    with local_auth="t" bound as the domain account). A value pydantic would reject counts as True:
+    a doubtful local_auth is refused or noted, never dropped in silence."""
+    if isinstance(v, str):
+        return v.strip().lower() not in _FALSE_TEXT
+    if isinstance(v, bool) or v is None:
+        return bool(v)
+    if isinstance(v, (int, float)):
+        return v != 0
+    return True
+
+
+def _sort_stray_params(entry: ToolEntry, stray: dict, arguments: dict) -> tuple[list, list, list]:
+    """What to do with the common params (NXC_CALL_FIRST_CLASS) a call gave a tool that does not
+    take them, at the top level of nxc_call or inside `arguments` alike: the server instructions
+    allow both. Until 1.0.15 only the top level was filtered, so the same param inside `arguments`
+    came back as a pydantic "Unexpected keyword argument" and cost the model a turn (37 times in
+    33 qwen runs of the bench, 2026-11-23 to 12-04: local_auth=false on ldap_kerberoast, domain on
+    the workspace tools). Dropping is not always harmless, so a param that would change WHICH
+    account logs in or with WHAT secret is refused and nothing runs (adversarial review of
+    2026-12-04): local_auth=true on an ldap tool would bind as the DOMAIN account of that name
+    with a local secret; `password` on smb_spray without `passwords` would spray an empty password.
+    A param that names no account is dropped with a note (review of 12-05): domain on ssh without a
+    username, local_auth on an anonymous or ticket bind, ntlm_hash next to a password or key.
+
+    Returns (notes, refuse_now, refuse_if_complete). `notes` are the dropped params worth telling
+    (a false or empty one is dropped silently). A refusal is {param, error, fix, set, remove}:
+    `refuse_now` before the missing-argument check; `refuse_if_complete` only once nothing is
+    missing (smb_spray without `usernames`: the missing-argument answer renames the singular forms
+    itself, values kept)."""
+    props = (entry.parameters or {}).get("properties") or {}
+    proto = entry.protocol or entry.name.split("_")[0]
+    want_local = _flag(stray.get("local_auth")) or _flag(arguments.get("local_auth"))
+
+    def given(p):
+        return p in props and not _absent(arguments.get(p))
+
+    notes, now, later = [], [], []
+    for k, v in stray.items():
+        if v is None or v is False or _absent(v) or (k == "local_auth" and not _flag(v)):
+            continue
+        if "targets" not in props:              # reads the nxc workspace: no login, no target
+            hint = " (to filter by host, use `host`)" if k == "targets" and "host" in props else ""
+            notes.append(f"{k} ignored: {entry.name} contacts no target{hint}")
+            continue
+        plural = _PLURAL.get(k)
+        if plural in props:
+            if not _absent(arguments.get(plural)):
+                notes.append(f"{k} ignored: {entry.name} takes `{plural}` (a list), which you gave")
+            elif plural not in entry.required:
+                no_secret = all(_absent(arguments.get(p)) for p in _PLURAL.values() if p in props
+                                and p != "usernames")
+                left_out = ("would try an EMPTY password for each account" if no_secret
+                            else f"would run without your {k}")
+                later.append({
+                    "param": k,
+                    "error": f"{entry.name} takes `{plural}` (a list), not `{k}`",
+                    "fix": (f"Left out, {k} is not sent and {entry.name} {left_out}. The "
+                            f"suggested_call moves your value into `{plural}`."),
+                    "set": {plural: v if isinstance(v, list) else [v]}, "remove": [k]})
+            continue
+        if k == "local_auth" and "domain" in props:          # ldap: a bind is a domain logon
+            creds = [p for p in ("username", "password", "ntlm_hash", "cred_id") if given(p)]
+            if not creds:                       # anonymous, a ticket or a certificate: no account
+                notes.append(f"local_auth ignored: an {proto.upper()} bind is a domain logon")
+                continue
+            ph = {"username": "<a domain account>", "password": "<its password>",
+                  "ntlm_hash": "<its NT hash>", "cred_id": "<the id of a domain credential>"}
+            now.append({
+                "param": k,
+                "error": f"{entry.name} cannot log in with local_auth=true",
+                "fix": (f"An {proto.upper()} bind is a domain logon: a local account cannot "
+                        "bind, and leaving local_auth out would log in as a DOMAIN account "
+                        "instead of the local one you meant. Use a domain account, or an "
+                        "smb/winrm/wmi/mssql tool, which take local_auth=true."),
+                "set": {p: ph[p] for p in creds}, "remove": [k]})
+            continue
+        if k == "local_auth" and proto in ("ssh", "ftp"):    # no domain: the account is local
+            notes.append(f"local_auth ignored: {proto} logins have no domain, so the account "
+                         "is already the target's own")
+            continue
+        if k == "ntlm_hash" and "password" in props:          # ssh, ftp, vnc: no pass-the-hash
+            other = [p for p in ("password", "key_file", "cred_id") if given(p)]
+            if other:                           # the login uses the secret given next to it
+                notes.append(f"ntlm_hash ignored: {proto} has no pass-the-hash, the login uses "
+                             f"your {' and '.join(f'`{p}`' for p in other)}")
+                continue
+            alts = [p for p in ("key_file", "cred_id") if p in props]
+            alt = f" (or {' or '.join(f'`{p}`' for p in alts)})" if alts else ""
+            now.append({
+                "param": k,
+                "error": f"{entry.name} cannot use ntlm_hash",
+                "fix": (f"{proto.upper()} has no pass-the-hash: log in with the account's "
+                        f"`password`{alt} instead, or use an smb/winrm/wmi/mssql tool, which "
+                        "take ntlm_hash."),
+                "set": {"password": "<the account's password>"}, "remove": [k]})
+            continue
+        if k == "domain" and given("username") and not want_local:     # ssh, ftp
+            now.append({
+                "param": k,
+                "error": f"{entry.name} cannot take domain",
+                "fix": (f"{entry.name} logs in with `username` as the target host knows it, with "
+                        "no separate domain: leaving domain out would log in as a LOCAL account "
+                        "of that name. Resend without domain if that is the account you mean."),
+                "set": {}, "remove": [k]})
+            continue
+        why = (", local_auth=true asks for a local account" if k == "domain" and want_local
+               else f": {proto} has no {k}" if proto in ("nfs", "vnc") else "")
+        notes.append(f"{k} ignored: {entry.name} does not take it{why}")
+    return notes, now, later
+
+
+def _stray_refusal_reply(entry: ToolEntry, arguments: dict, dropped: dict, refusals: list[dict],
+                         missing: list[str], repeat: int) -> dict:
+    """The answer to a call refused by _sort_stray_params: nothing ran, why, and the call itself
+    corrected: the model's other values kept, renamed like the missing-argument answer does
+    (filter -> ldap_filter, replay of 12-05), what must change as a placeholder or moved. A
+    placeholder sent back unchanged is caught by _unfilled_reply, never run."""
+    call_args, renamed, unknown = _rebuild_call(entry, arguments, dropped)
+    for r in refusals:
+        for k in r["remove"]:
+            call_args.pop(k, None)
+        call_args.update(r["set"])
+    sig = _signature(entry)
+    for p in entry.required:
+        if p not in call_args:
+            call_args[p] = _placeholder(p, sig["required"].get(p, "string"))
+    refused = {r["param"] for r in refusals}       # their own fix already says where they go
+    renamed = {w: r for w, r in renamed.items() if w not in refused}
+    absent = [p for p in missing if p not in renamed.values()]
+    parts = [f"Same error {repeat}x."] if repeat >= 2 else []
+    parts += [r["fix"] for r in refusals]
+    if absent:
+        parts.append(f"Your call has no {_names(absent)}, which {entry.name} requires.")
+    parts += _rename_notes(entry, renamed, unknown)
+    parts.append("Send the suggested_call below; replace each <...> with a real value.")
+    out: dict = {"error": "; ".join(r["error"] for r in refusals) + ": nothing ran"}
+    if missing:
+        out["missing"] = missing
+    out["fix"] = " ".join(parts)
+    out["suggested_call"] = {"name": entry.name, "arguments": call_args}
+    if repeat >= 2:
+        out["repeat"] = repeat
+    elif missing or unknown:
+        out["signature"] = sig
+    return out
+
+
+def _unfilled_reply(entry: ToolEntry, unfilled: list[str], repeat: int) -> dict:
+    """The answer to a call that still holds a placeholder (<...>) in an optional parameter. A
+    required one counts as missing, but an optional one went to nxc as text (review of 12-05: a
+    refusal's suggested_call sent back unchanged ran `ssh -u jon.snow -p '<the account's
+    password>'`, a failed login that counts toward the account's lockout). Nothing runs."""
+    parts = [f"Same error {repeat}x."] if repeat >= 2 else []
+    parts.append(f"{_names(unfilled)} still {'holds' if len(unfilled) == 1 else 'hold'} a "
+                 "placeholder (<...>), and a placeholder is never sent to nxc. Put the real value "
+                 "in its place and send the call again.")
+    out = {"error": f"placeholder left in {', '.join(unfilled)} for {entry.name!r}: nothing ran",
+           "unfilled": unfilled, "fix": " ".join(parts)}
+    if repeat >= 2:
+        out["repeat"] = repeat
+    return out
+
+
+# The index of the running server, for answers built outside nxc_call (missing_name_reply).
+_REGISTERED: dict = {}
+
+
+def missing_name_reply(args: dict) -> dict | None:
+    """The answer to an nxc_call without `name`, built by server.NormalizeArgsMiddleware before
+    pydantic rejects it. Pydantic's own text named `name` as missing and every tool parameter
+    sent next to it (ldap_filter, attributes) as an "Unexpected keyword argument": 8 of qwen's 18
+    missing-argument errors on 2026-12-03. None when no dynamic index is registered."""
+    by_name = _REGISTERED.get("by_name")
+    if by_name is None:
+        return None
+    inner = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+    sent = {k: v for k, v in args.items() if k not in ("name", "arguments") and not _absent(v)}
+    sent.update({k: v for k, v in inner.items() if not _absent(v)})
+    own = sorted(k for k in sent if k not in NXC_CALL_FIRST_CLASS)
+    fits = sorted(e.name for e in by_name.values()
+                  if own and set(own) <= set((e.parameters or {}).get("properties") or {}))
+    guess = fits[0] if len(fits) == 1 else None
+    if guess:
+        # The guessed tool's other required params, as placeholders (t2_ldap_secret: no targets).
+        sig = _signature(by_name[guess])
+        for p, t in sig["required"].items():
+            if p not in sent:
+                sent[p] = _placeholder(p, t)
+    parts = ["`name` is the tool to run; find it with nxc_find_tool(\"<what you want to do>\")."]
+    if own:
+        parts.append(f"{_names(own)} {'is a parameter' if len(own) == 1 else 'are parameters'} "
+                     "of that tool: they go inside `arguments`, next to `name`.")
+    if guess:
+        parts.append(f"Only {guess} takes {_names(own)}: the call below uses it; check that it "
+                     "is the tool you want.")
+    elif 1 < len(fits) <= 4:
+        parts.append(f"The tools that take {_names(own)}: {', '.join(fits)}.")
+    return {
+        "error": "missing required argument(s) for 'nxc_call': name",
+        "missing": ["name"],
+        "fix": " ".join(parts),
+        "suggested_call": {"name": guess or "<tool name from nxc_find_tool>", "arguments": sent},
+    }
 
 
 def register(mcp, get_config, index) -> None:
@@ -881,6 +1231,7 @@ def register(mcp, get_config, index) -> None:
     # Only TOOL-kind entries are nxc_call dispatch targets / catalog groups. Module entries are
     # searchable (find_tool) and describable, but run via nxc_run_module, not nxc_call dispatch.
     by_name = {e.name: e for e in index if e.kind == "tool"}
+    _REGISTERED["by_name"] = by_name
     # First-wins so describe() agrees with find_tool's first-sorted protocol for a module that
     # several enabled protocols expose under the same name.
     by_module: dict[str, ToolEntry] = {}
@@ -1084,10 +1435,10 @@ def register(mcp, get_config, index) -> None:
         entry wins). Every OTHER tool parameter goes inside `arguments`. Returns the tool's result; the recon/loot/full gate still applies.
         """
         # Fold first-class top-level params into `arguments` (explicit arguments entry wins).
-        # Only params the target tool ACCEPTS are folded: a top-level local_auth on an ldap tool,
-        # or username on smb_spray, would otherwise turn into an "unexpected keyword" error round
-        # trip. A truthy one the tool cannot take is reported in `auth_note`; None/"" are ignored
-        # (clients mangle empty strings; auth.py adds -p '' itself for a username-only bind).
+        # Only params the target tool ACCEPTS are folded; the others, and the same params inside
+        # `arguments`, go to _sort_stray_params (dropped with a note, or refused when dropping
+        # would change the login). None/"" at the top level are ignored (clients mangle empty
+        # strings; auth.py adds -p '' itself for a username-only bind).
         arguments = dict(arguments) if isinstance(arguments, dict) else {}
         _accepts = (set(((by_name[name].parameters or {}).get("properties") or {}))
                     if name in by_name else None)
@@ -1101,18 +1452,33 @@ def register(mcp, get_config, index) -> None:
             inner = arguments.pop("arguments")
             arguments = {**arguments, **inner}
         _auth_notes = []
+        # Common params the tool does not take, from the top level or from `arguments` (the
+        # explicit `arguments` entry wins): sorted by _sort_stray_params below, into dropped (with
+        # a note, or silently when false/empty) or refused. `_dropped` keeps the truthy ones for
+        # the missing-argument answer, which renames username/password to smb_spray's lists.
+        # An empty `arguments` entry (None, "", a placeholder) does not hide a top-level value: the
+        # call `local_auth=true, arguments={"local_auth": null}` asked for a local login (review
+        # of 12-05: it bound as the domain account).
+        _stray: dict = {}
         for _k, _v in (("targets", targets), ("username", username),
                        ("password", password), ("domain", domain),
                        ("ntlm_hash", ntlm_hash), ("local_auth", local_auth)):
-            if _v is None or _v == "" or _k in arguments:
+            if _v is None or _v == "" or (_k in arguments and not _absent(arguments[_k])):
                 continue
             if _accepts is not None and _k not in _accepts:
-                if _v:
-                    _auth_notes.append(f"{_k} ignored: {name} does not take it")
+                _stray[_k] = _v
                 continue
             arguments[_k] = _v
-        # local_auth + domain is refused by auth.py; a local login has no domain, so drop it.
-        if arguments.get("local_auth") is True and arguments.get("domain"):
+        if _accepts is not None:
+            for _k in NXC_CALL_FIRST_CLASS:
+                if _k in arguments and _k not in _accepts:
+                    _stray.setdefault(_k, arguments.pop(_k))
+        _dropped = {k: v for k, v in _stray.items() if v is not False and not _absent(v)}
+        # local_auth + domain is refused by auth.py; a local login has no domain, so drop it. The
+        # text "true" counts too: pydantic turns it into True before auth.py sees it.
+        _la = arguments.get("local_auth")
+        if (_la is True or (isinstance(_la, str) and _la.strip().lower() in _TRUE_TEXT)) \
+                and arguments.get("domain"):
             _auth_notes.append(f"domain {arguments.pop('domain')!r} ignored: local_auth=true logs in "
                                "as a local account")
         if name not in by_name:
@@ -1132,50 +1498,13 @@ def register(mcp, get_config, index) -> None:
                          '"shares"), then nxc_call it. To VERIFY a credential, just run an smb '
                          'tool (e.g. smb_enum_hosts) with it -- a [+] result means it is valid. '
                          'For a specific nxc -M module (ms17-010, spooler...), use '
-                         'nxc_run_module(module="<name>", targets=[...]).'),
+                         'nxc_call(name="nxc_run_module", arguments={"protocol": "<proto>", '
+                         '"module": "<name>", "targets": [...]}).'),
             }
         entry = by_name[name]
-        missing = [
-            p for p in entry.required
-            if p not in arguments or arguments[p] in (None, "", [])
-        ]
-        if missing:
-            key = (name, tuple(missing))
-            arg_fail["n"] = arg_fail["n"] + 1 if arg_fail["key"] == key else 1
-            arg_fail["key"] = key
-            if arg_fail["n"] >= 2:
-                # Same miss re-sent -> break the superstition loop with a terse imperative
-                # (the model got the full signature on the first miss; repeating it doesn't help).
-                return {
-                    "error": f"missing required argument(s) for {name!r}: {', '.join(missing)}",
-                    "missing": missing,
-                    "suggested_call": _suggested_call(entry),
-                    "repeat": arg_fail["n"],
-                    "hint": (f"Same error {arg_fail['n']}x. Copy `suggested_call` EXACTLY, fill its "
-                             "values, and send THAT -- stop re-sending the same shape."),
-                }
-            # First miss: the recurring small-model failure is calling nxc_call with only a name
-            # (or dropping `targets`/creds), then looping. Hand back the concrete call to make.
-            return {
-                "error": f"missing required argument(s) for {name!r}: {', '.join(missing)}",
-                "missing": missing,
-                "signature": _signature(entry),
-                "suggested_call": _suggested_call(entry),
-                "hint": ('Fill EVERY required param. The common ones (targets/username/password/'
-                         'ntlm_hash/domain/local_auth) may be passed at the top level of nxc_call OR '
-                         'inside `arguments`; '
-                         'every other param goes inside `arguments`. `targets` takes the whole scope '
-                         'in one call (IP, CIDR 10.0.0.0/24, range, or hostname). Nothing is '
-                         'remembered between calls, so pass creds again each time.'),
-            }
-        arg_fail["key"] = None            # args complete -> clear any missing-args streak
-        # Coerce a near-miss into a list for list params (targets='x' -> ['x'], sessions=2 -> [2],
-        # sessions="1,2" -> ["1","2"]), the single most common ValidationError, before pydantic.
-        _props = (entry.parameters or {}).get("properties", {})
-        for _p, _v in list(arguments.items()):
-            if _is_list_param(_props.get(_p)):
-                arguments[_p] = _coerce_list_arg(_v, _props.get(_p))
         folded = _folded_args.get()
+        _notes, _refuse_now, _refuse_complete = _sort_stray_params(entry, _stray, arguments)
+        _auth_notes.extend(_notes)
 
         def _out(d):
             # The model view (stdout cap, key order) is applied by server.ModelViewMiddleware,
@@ -1193,6 +1522,89 @@ def register(mcp, get_config, index) -> None:
                     "`arguments`.")}
             return d
 
+        _props = (entry.parameters or {}).get("properties", {})
+
+        def _gate_first(missing_: list[str], problem: str | None = None):
+            # A tool the mode refuses whatever its arguments: answer with the refusal (after the
+            # scope check, as execute() does), not with arguments the model would fix for nothing.
+            # None when the mode lets the tool run (or it is not in FIXED_GATE_TIER).
+            tier = FIXED_GATE_TIER.get(name)
+            cfg = get_config() if tier else None
+            if cfg is None:
+                return None
+            given = arguments.get("targets")
+            if _absent(given):
+                given = None
+            elif isinstance(given, str) or (isinstance(given, list)
+                                            and all(isinstance(t, str) for t in given)):
+                given = _coerce_list_arg(given, _props.get("targets"))
+            else:
+                # Malformed targets ([10], a dict): the scope check cannot read them (it crashed
+                # on `[10]`, review of 12-05) and a dict's keys would be looked up as hostnames.
+                # The argument answer comes first; the mode refuses the corrected call.
+                return None
+            try:
+                refuse_before_args(cfg, name, entry.protocol, given, tier, missing_, problem)
+            except GuardrailError as exc:
+                arg_fail["key"] = None
+                return _out({"error": f"Error calling tool {name!r}: {exc}", "tool": name})
+            return None
+
+        missing = [p for p in entry.required if _absent(arguments.get(p))]
+
+        def _streak(key) -> int:
+            # The same refusal twice in a row is a loop: the answer says so and drops `signature`.
+            arg_fail["n"] = arg_fail["n"] + 1 if arg_fail["key"] == key else 1
+            arg_fail["key"] = key
+            return arg_fail["n"]
+
+        def _refuse(refusals: list[dict]):
+            params = tuple(r["param"] for r in refusals)
+            gated = _gate_first([], "takes no " + ", ".join(params))
+            if gated is not None:
+                return gated
+            n = _streak((name, tuple(missing), "refused", params))
+            return _out(_stray_refusal_reply(entry, arguments, _dropped, refusals, missing, n))
+
+        if _refuse_now:                   # before the missing-argument answer: see its docstring
+            return _refuse(_refuse_now)
+        if missing:
+            gated = _gate_first(missing)
+            if gated is not None:
+                return gated
+            n = _streak((name, tuple(missing)))
+            return _out(_missing_args_reply(entry, arguments, _dropped, missing, n))
+        # A placeholder in an optional param would reach nxc as text (a required one is missing).
+        unfilled = [k for k, v in arguments.items() if k in _props and _is_placeholder(v)]
+        if unfilled:
+            gated = _gate_first([], "has a placeholder in " + ", ".join(unfilled))
+            if gated is not None:
+                return gated
+            n = _streak((name, "unfilled", tuple(unfilled)))
+            return _out(_unfilled_reply(entry, unfilled, n))
+        if _refuse_complete:
+            return _refuse(_refuse_complete)
+        arg_fail["key"] = None            # args complete -> clear any missing-args streak
+        # null means "not given": left out, the tool's default applies. Models send kerberos=None
+        # or use_kcache=None, which a bool param refuses with a type error (a lost turn).
+        for _p in [p for p, v in arguments.items() if v is None]:
+            del arguments[_p]
+        # Coerce a near-miss into a list for list params (targets='x' -> ['x'], sessions=2 -> [2],
+        # sessions="1,2" -> ["1","2"]), the single most common ValidationError, before pydantic.
+        for _p, _v in list(arguments.items()):
+            if _is_list_param(_props.get(_p)):
+                arguments[_p] = _coerce_list_arg(_v, _props.get(_p))
+
+        def _invalid(reply: dict | None):
+            # A validation error never reached execute(), so its mode gate never ran: a tool the
+            # mode refuses whatever its arguments answers with that refusal, as a missing argument
+            # does (bench runs: smb_sam with laps=false in recon, smb_exec with an `authentication`
+            # dict in loot got a type error, fixed it, and only then learnt the mode refuses it).
+            if reply is None:
+                return None
+            fields = ", ".join(reply.get("invalid_fields") or []) or "a wrong argument"
+            return _gate_first([], f"has invalid argument(s): {fields}") or _out(reply)
+
         # A repeat of an identical call is always re-dispatched: the server cannot tell a loop
         # from a re-check after a state change or a client that lost the first result.
         try:
@@ -1202,10 +1614,11 @@ def register(mcp, get_config, index) -> None:
             # surfaces as a ToolError carrying the original message) and arg-validation
             # errors -- a validation error is reshaped into the actionable missing-args form;
             # anything else is returned verbatim so the model can adjust rather than crash.
-            return _out(_reformat_validation(str(exc), entry) or {"error": str(exc), "tool": name})
+            return _invalid(_validation_of(exc, entry)) or _out(
+                {"error": str(exc), "tool": name})
         except Exception as exc:  # noqa: BLE001 -- never let a dispatch failure kill the turn
-            return _out(_reformat_validation(str(exc), entry)
-                        or {"error": f"{type(exc).__name__}: {exc}", "tool": name})
+            return _invalid(_validation_of(exc, entry)) or _out(
+                {"error": f"{type(exc).__name__}: {exc}", "tool": name})
         if result.structured_content is not None:
             return _out(result.structured_content)
         text = "\n".join(getattr(c, "text", "") for c in (result.content or []))

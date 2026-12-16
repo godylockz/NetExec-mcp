@@ -31,6 +31,7 @@ from ..auth import build_auth_flags
 from ..config import download_target, report_download
 from ..executor import execute
 from ..results import (
+    impersonation_next_step,
     parse_lsa_secrets,
     parse_mssql_databases,
     parse_mssql_impersonate,
@@ -703,7 +704,10 @@ def register(mcp, get_config) -> None:
 
         Surfaces `EXECUTE AS` / IMPERSONATE grants -- a common MSSQL privilege-escalation
         path (e.g. impersonate a sysadmin login). Includes a structured `impersonation`
-        list: `{host, principal}` per impersonable login.
+        list: `{host, principal, grantee}` per grant, where `grantee` can impersonate
+        `principal` (`any login`: every login; `principal_id N`: an unnamed login;
+        grantee `public`: every login). As sysadmin it lists every login's grants, not
+        only this one's. nxc before d893036f gives no `grantee`.
         """
         result = await _mssql_module(
             get_config, "enum_impersonate", targets, offensive=False, port=port,
@@ -714,6 +718,12 @@ def register(mcp, get_config) -> None:
             pem_cert=pem_cert, pem_key=pem_key,
         )
         result["impersonation"] = parse_mssql_impersonate(result["stdout"])
+        # The call that uses a grant, only where mssql_query is allowed (full): elsewhere it
+        # would point at a refused call.
+        if get_config().allow_offensive:
+            step = impersonation_next_step(result["impersonation"])
+            if step:
+                result["next_step"] = step
         return result
 
     @mcp.tool()
