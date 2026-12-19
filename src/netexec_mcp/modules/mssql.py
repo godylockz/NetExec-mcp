@@ -6,7 +6,7 @@ AD foothold -- auth maps to SQL logins / Windows auth, and `sysadmin` grants
 ``xp_cmdshell``-style RCE. The tools span:
 
   * **Read-only** (``offensive=False``) -- auth check / fingerprint, database &
-    table listing, and RID brute-forcing (SID enumeration).
+    table listing, RID brute-forcing (SID enumeration), and the domain SID.
   * **Offensive** (``offensive=True``, only under ``NXC_MODE=full``) -- arbitrary
     T-SQL queries (write-capable), command execution (cmd / PowerShell, needs
     sysadmin), credential dumping (sam/lsa), and file get/put.
@@ -32,6 +32,7 @@ from ..config import download_target, report_download
 from ..executor import execute
 from ..results import (
     impersonation_next_step,
+    parse_domain_sid,
     parse_lsa_secrets,
     parse_mssql_databases,
     parse_mssql_impersonate,
@@ -246,6 +247,45 @@ def register(mcp, get_config) -> None:
         result["accounts"] = parse_rid_brute(result["stdout"])
         return result
 
+    @mcp.tool()
+    async def mssql_get_sid(
+        targets: list[str],
+        port: int | None = None,
+        mssql_timeout: int | None = None,
+        username: str | None = None,
+        password: str | None = None,
+        ntlm_hash: str | None = None,
+        domain: str | None = None,
+        local_auth: bool = False,
+        kerberos: bool = False,
+        use_kcache: bool = False,
+        cred_id: int | None = None,
+        kdc_host: str | None = None,
+        aes_key: str | None = None,
+        ccache: str | None = None,
+        pfx_cert: str | None = None,
+        pfx_base64: str | None = None,
+        pfx_pass: str | None = None,
+        pem_cert: str | None = None,
+        pem_key: str | None = None,
+    ) -> dict:
+        """Get the domain SID through the SQL server (`--get-sid`).
+
+        Asks the server for the SID of an account of its domain and drops the RID. Read-only;
+        needs a valid login but not sysadmin. Only works when the server is domain-joined.
+        Includes `domain_sid`: `[{host, sid}]`.
+        """
+        result = await _mssql_run(
+            get_config, ["--get-sid"], targets, port=port, mssql_timeout=mssql_timeout,
+            username=username, password=password, ntlm_hash=ntlm_hash, domain=domain,
+            local_auth=local_auth, kerberos=kerberos, use_kcache=use_kcache,
+            cred_id=cred_id, kdc_host=kdc_host, aes_key=aes_key, ccache=ccache,
+            pfx_cert=pfx_cert, pfx_base64=pfx_base64, pfx_pass=pfx_pass, pem_cert=pem_cert,
+            pem_key=pem_key,
+        )
+        result["domain_sid"] = parse_domain_sid(result["stdout"])
+        return result
+
     # ---- Offensive (loot for read-only credential/file harvest; full for write/exec) ---- #
 
     @mcp.tool()
@@ -278,8 +318,10 @@ def register(mcp, get_config) -> None:
         treated as read-only recon. For read-only enumeration use `mssql_database` /
         `mssql_rid_brute`. The query is passed as a single argv token.
 
-        Result sets are parsed into a structured `rows` list (`{column: value}` per row);
-        the raw `stdout` is then capped at the model boundary since `rows` carries the data.
+        Result sets are parsed into a structured `rows` list (`{column: value}` per row; two
+        columns with one name become `name`, `name_2`; with several targets each row carries
+        its `host`); the raw `stdout` is then capped at the model boundary since `rows`
+        carries the data.
         """
         if not query or not query.strip():
             raise ValueError("query is required for mssql_query")
@@ -584,7 +626,7 @@ def register(mcp, get_config) -> None:
         """
         if not remote_path:
             raise ValueError("remote_path is required for mssql_get_file")
-        abs_path, was_rel = download_target(get_config(), local_path, remote_path)
+        abs_path, was_rel, before = download_target(get_config(), local_path, remote_path)
         result = await _mssql_run(
             get_config, ["--get-file", remote_path, abs_path], targets, offensive=True, dump=True,
             port=port, mssql_timeout=mssql_timeout, username=username, password=password,
@@ -593,7 +635,7 @@ def register(mcp, get_config) -> None:
             ccache=ccache, pfx_cert=pfx_cert, pfx_base64=pfx_base64, pfx_pass=pfx_pass,
             pem_cert=pem_cert, pem_key=pem_key,
         )
-        return report_download(result, get_config(), abs_path, was_rel)
+        return report_download(result, get_config(), abs_path, was_rel, before=before)
 
     @mcp.tool()
     async def mssql_put_file(

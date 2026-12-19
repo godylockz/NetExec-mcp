@@ -58,7 +58,7 @@ NXC_CALL_FIRST_CLASS = ("targets", "username", "password", "domain", "ntlm_hash"
 # Name prefixes that map to a protocol / group (for deriving `protocol`). nxc_* and
 # workspace_* are meta/offline, not a wire protocol, but are still useful groupings.
 _KNOWN_PREFIXES = frozenset(
-    {"smb", "ldap", "winrm", "mssql", "wmi", "rdp", "ssh", "ftp", "nfs", "vnc",
+    {"smb", "ldap", "winrm", "mssql", "wmi", "rdp", "ssh", "ftp", "nfs", "vnc", "psql",
      "workspace", "nxc"}
 )
 
@@ -252,6 +252,30 @@ _TOKEN_SYNONYMS = {
     "kill": ("taskkill",),
 }
 
+# A file to read is a get_file (or a cat), a file to write a put_file. The verbs are stopwords
+# ("read", "get", "view"... state the action, not the target), so "read a file" kept only
+# "file", a name-part of every *_get_file, *_put_file and of smb_generate_hosts_file /
+# smb_generate_krb5_file: with protocol="smb" the four tied and the alphabet gave the first
+# place to smb_generate_hosts_file (2026-12-19). Next to a word for a file, the verb breaks such
+# a tie (_sort_ranked) and nothing else: as a synonym it also outranked smb_sam and ntds-dump-raw
+# on "read the sam file" / "read the ntds file". "copy" says no direction, "list" asks a listing.
+_FILE_WORDS = frozenset({"file", "files"})
+_FILE_VERBS = {
+    "read": ("get", "cat"), "view": ("get", "cat"), "show": ("get", "cat"), "open": ("get", "cat"),
+    "get": ("get",), "fetch": ("get",), "grab": ("get",), "retrieve": ("get",), "pull": ("get",),
+    "download": ("get",),
+    "write": ("put",), "place": ("put",), "drop": ("put",), "plant": ("put",), "push": ("put",),
+    "upload": ("put",),
+}
+
+
+def _tie_preference(raw: list[str]) -> frozenset[str]:
+    """The tool name-parts a query's verb asks for, when it is about a file (see _FILE_VERBS)."""
+    if not _FILE_WORDS & set(raw):
+        return frozenset()
+    return frozenset(p for w in raw for p in _FILE_VERBS.get(w, ()))
+
+
 # A ticket to forge or to request is not a ticket cached on a host: those intents get no klist
 # expansion ("golden tickets" and "request service tickets ..." led with smb_klist).
 _NO_KLIST_WORDS = frozenset({"golden", "silver", "diamond", "sapphire", "ticketer",
@@ -397,7 +421,20 @@ def _stem_token(tok: str) -> str:
 # dpapi_hash / hash_spider (2026-10-31). "linked" prefix-matches the module name-part `link`
 # but not `links`, so every "linked servers" query led with exec_on_link/link_enable_cmdshell
 # (state-changing in full mode) above mssql_enum_links; as "links" it reaches both.
-_TOKEN_FOLDS = {"hashdump": "sam", "linked": "links"}
+# The psql tools carry nxc's protocol name, which no one types: a model writes PostgreSQL,
+# postgres or pg. As a synonym (_SYN_W) the word weighed less than another protocol's name.
+# The same names are accepted as the `protocol` hint (_norm_protocol).
+_PROTOCOL_ALIASES = {"postgres": "psql", "postgresql": "psql", "pgsql": "psql", "pg": "psql"}
+_TOKEN_FOLDS = {"hashdump": "sam", "linked": "links", **_PROTOCOL_ALIASES}
+
+
+def _norm_protocol(protocol: str | None) -> str | None:
+    """The `protocol` hint as the index names it: lowercased, PostgreSQL's names folded to
+    `psql` (protocol="postgres" was "not a valid protocol" and got no boost)."""
+    if not protocol:
+        return None
+    p = protocol.strip().lower()
+    return _PROTOCOL_ALIASES.get(p, p)
 
 
 def _score(entry: ToolEntry, tokens: list[str], expanded: list[str]) -> float:
@@ -445,7 +482,7 @@ def search_scored(index, query: str, protocol: str | None = None,
     """Ranked ``(score, entry)`` pairs -- the scoring core of :func:`search`. Exposing the
     score lets callers gauge match strength (e.g. a weak/zero top score -> suggest the nxc
     module long-tail rather than let the model give up)."""
-    proto = protocol.strip().lower() if protocol else None
+    proto = _norm_protocol(protocol)
     raw, tokens, expanded = _query_tokens(query, proto)
     has_query = bool(raw)
     scored: list[tuple[float, ToolEntry]] = []
@@ -462,7 +499,7 @@ def search_scored(index, query: str, protocol: str | None = None,
             scored.append((s, e))
     if has_query:
         scored = _demote_modules(scored, tokens)
-    _sort_ranked(scored)
+    _sort_ranked(scored, _tie_preference(raw))
     out: list[tuple[float, ToolEntry]] = []
     seen_modules: set[str] = set()
     for s, e in scored:
@@ -488,7 +525,7 @@ def _capability(e: ToolEntry) -> str:
     return e.name
 
 
-def _sort_ranked(scored: list[tuple[float, ToolEntry]]) -> None:
+def _sort_ranked(scored: list[tuple[float, ToolEntry]], prefer: frozenset[str] = frozenset()) -> None:
     """Order by score; break exact ties in place.
 
     A tool wins a tie with a module: it returns parsed fields and takes typed params. Among
@@ -497,13 +534,15 @@ def _sort_ranked(scored: list[tuple[float, ToolEntry]]) -> None:
     credential dump, on the alphabet). Within a tie, one capability offered by several protocols
     comes in DEFAULT_PROTOCOLS order, smb first -- on the alphabet "dump sam" led with mssql_sam
     and a bare "exec" with mssql_exec. Different capabilities keep their alphabetical order (no
-    smb_local_groups over ldap_groups)."""
+    smb_local_groups over ldap_groups), except that a tool whose name holds a part in `prefer`
+    (the verb of a file query, _tie_preference) comes before the others of its tie."""
     def tie(se):
         return round(se[0], 6), se[1].kind == "module", _capability(se[1])
     lead: dict = {}
     for se in scored:
         lead[tie(se)] = min(lead.get(tie(se), se[1].name), se[1].name)
-    scored.sort(key=lambda se: (-tie(se)[0], tie(se)[1], tie(se)[2] != "enum_hosts", lead[tie(se)],
+    scored.sort(key=lambda se: (-tie(se)[0], tie(se)[1], tie(se)[2] != "enum_hosts",
+                                not prefer & set(se[1].name.split("_")), lead[tie(se)],
                                 _PROTO_ORDER.get(se[1].protocol, len(_PROTO_ORDER)), se[1].name))
 
 
@@ -567,7 +606,7 @@ def _confidence_tokens(query: str, protocol: str | None = None) -> tuple[list[st
     """(literal, synonym-expanded) tokens, exactly as search_scored builds them. The confidence
     gauge must count synonym hits too, or a match ranked #1 BY a synonym is wrongly flagged
     low-confidence."""
-    _, lit, exp = _query_tokens(query, protocol.strip().lower() if protocol else None)
+    _, lit, exp = _query_tokens(query, _norm_protocol(protocol))
     return lit, exp
 
 
@@ -1092,11 +1131,11 @@ def _sort_stray_params(entry: ToolEntry, stray: dict, arguments: dict) -> tuple[
                         "smb/winrm/wmi/mssql tool, which take local_auth=true."),
                 "set": {p: ph[p] for p in creds}, "remove": [k]})
             continue
-        if k == "local_auth" and proto in ("ssh", "ftp"):    # no domain: the account is local
+        if k == "local_auth" and proto in ("ssh", "ftp", "psql"):   # no domain: the account is local
             notes.append(f"local_auth ignored: {proto} logins have no domain, so the account "
                          "is already the target's own")
             continue
-        if k == "ntlm_hash" and "password" in props:          # ssh, ftp, vnc: no pass-the-hash
+        if k == "ntlm_hash" and "password" in props:          # ssh, ftp, vnc, psql: no pass-the-hash
             other = [p for p in ("password", "key_file", "cred_id") if given(p)]
             if other:                           # the login uses the secret given next to it
                 notes.append(f"ntlm_hash ignored: {proto} has no pass-the-hash, the login uses "
@@ -1112,12 +1151,13 @@ def _sort_stray_params(entry: ToolEntry, stray: dict, arguments: dict) -> tuple[
                         "take ntlm_hash."),
                 "set": {"password": "<the account's password>"}, "remove": [k]})
             continue
-        if k == "domain" and given("username") and not want_local:     # ssh, ftp
+        if k == "domain" and given("username") and not want_local:     # ssh, ftp, psql
+            who = "the database role" if proto == "psql" else "a LOCAL account"
             now.append({
                 "param": k,
                 "error": f"{entry.name} cannot take domain",
                 "fix": (f"{entry.name} logs in with `username` as the target host knows it, with "
-                        "no separate domain: leaving domain out would log in as a LOCAL account "
+                        f"no separate domain: leaving domain out would log in as {who} "
                         "of that name. Resend without domain if that is the account you mean."),
                 "set": {}, "remove": [k]})
             continue
@@ -1263,7 +1303,7 @@ def register(mcp, get_config, index) -> None:
         redirects instead of dead-ending). Then search with nxc_find_tool and run with nxc_call.
         """
         if protocol:
-            proto = protocol.strip().lower()
+            proto = _norm_protocol(protocol)
             tools = [{"name": e.name, "summary": e.summary}
                      for e in by_protocol.get(proto, [])]
             out = {"protocol": proto, "count": len(tools), "tools": tools}
@@ -1312,7 +1352,7 @@ def register(mcp, get_config, index) -> None:
         views = [_match_view(e, common_optional) for e in matches]
         out = {"query": query, "count": len(matches), "matches": views}
         note = None
-        if protocol and protocol.strip().lower() not in by_protocol:
+        if protocol and _norm_protocol(protocol) not in by_protocol:
             note = (f"{protocol.strip().lower()!r} is not a valid protocol (valid: "
                     f"{', '.join(sorted(by_protocol))}); ranked across all protocols instead.")
         if not matches:

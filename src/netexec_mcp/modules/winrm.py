@@ -415,7 +415,7 @@ def register(mcp, get_config) -> None:
         """
         if not remote_path:
             raise ValueError("remote_path is required for winrm_get_file")
-        abs_path, was_rel = download_target(get_config(), local_path, remote_path)
+        abs_path, was_rel, before = download_target(get_config(), local_path, remote_path)
         result = await _winrm_run(
             get_config, ["--get-file", remote_path, abs_path], targets, offensive=True, dump=True,
             port=port, check_proto=check_proto, http_timeout=http_timeout,
@@ -423,7 +423,7 @@ def register(mcp, get_config) -> None:
             local_auth=local_auth, kerberos=kerberos, use_kcache=use_kcache,
             kdc_host=kdc_host, ccache=ccache, cred_id=cred_id, laps=laps,
         )
-        return report_download(result, get_config(), abs_path, was_rel)
+        return report_download(result, get_config(), abs_path, was_rel, before=before)
 
     @mcp.tool()
     async def winrm_put_file(

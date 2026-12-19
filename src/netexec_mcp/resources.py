@@ -123,7 +123,7 @@ NetExec persists what it finds to per-protocol SQLite files under
 target is contacted, no creds are needed, nothing executes -- they recall what
 earlier live runs collected. `NXC_WORKSPACE` selects the store (default
 `"default"`); override per call with the `workspace` argument. All tools take a
-`protocol` arg (smb, ldap, mssql, winrm, ssh) except `workspace_cred_reach`,
+`protocol` arg (smb, ldap, mssql, winrm, ssh, psql) except `workspace_cred_reach`,
 which spans them all.
 
 The collected data is ALSO browsable directly as resources (no tool call needed):
@@ -140,13 +140,14 @@ stored; use the tools below when you need filtering (by username/host) or a spec
 
 ## The tools
 - `workspace_hosts(protocol)`      -- host inventory; smb adds zerologon/petitpotam/
-  signing flags, ldap adds signing_required, ssh has host/banner.
+  signing flags, ldap adds signing_required, ssh has host/banner, psql has
+  host/port/banner/tls_supported.
 - `workspace_admins(protocol)`     -- who-is-admin-where (admin_relations).
 - `workspace_loggedin(protocol)`   -- who-is-logged-in-where (loggedin_relations).
 - `workspace_creds(protocol)`      -- credentials collected; secret returned in every mode
   (local read, not a target action). Reuse via username + secret (+ domain) passed to a tool.
 - `workspace_cred_reach(username?)` -- **cross-protocol**: one account's admin /
-  session / known-credential reach across smb+ldap+mssql+winrm+ssh at once.
+  session / known-credential reach across smb+ldap+mssql+winrm+ssh+psql at once.
 
 ldap records hosts + users only (no relations) -> its admins/loggedin views are
 empty by design. ssh keys its principals on the `credentials` table (no domain).
@@ -290,6 +291,7 @@ def register(mcp, get_config) -> None:
             for r in rows:
                 dom = f"{r['domain']}\\" if r.get("domain") else ""
                 host = r.get("hostname") or r.get("ip") or r.get("host") or "?"
+                host += f":{r['port']}" if r.get("port") else ""    # psql only (workspace._PORT_KEYED_HOSTS)
                 out.append(f"- `{dom}{r.get('username')}` → **{host}**")
             out.append("")
         if not found:
@@ -317,6 +319,7 @@ def register(mcp, get_config) -> None:
             for r in rows:
                 dom = f"{r['domain']}\\" if r.get("domain") else ""
                 host = r.get("hostname") or r.get("ip") or r.get("host") or "?"
+                host += f":{r['port']}" if r.get("port") else ""    # psql only (workspace._PORT_KEYED_HOSTS)
                 shell = " (shell)" if r.get("shell") else ""
                 out.append(f"- `{dom}{r.get('username')}` → **{host}**{shell}")
             out.append("")
@@ -332,7 +335,7 @@ def register(mcp, get_config) -> None:
                f"Workspace `{name}`. Hosts nxc has recorded (local read). For per-protocol "
                "columns use the `workspace_hosts` tool.", ""]
         found = False
-        for proto in ("smb", "ldap", "mssql", "winrm", "rdp", "ssh", "nfs"):
+        for proto in ("smb", "ldap", "mssql", "winrm", "rdp", "ssh", "nfs", "psql"):
             path = ws.db_path(name, proto)
             if not path.exists():
                 continue
@@ -344,6 +347,8 @@ def register(mcp, get_config) -> None:
             for r in rows:
                 label = r.get("hostname") or r.get("host") or "?"
                 ip = r.get("ip") or r.get("host") or ""
+                if proto in ws._PORT_KEYED_HOSTS and r.get("port"):
+                    ip += f":{r['port']}"           # two PostgreSQL servers on one address
                 extra = " · ".join(x for x in (r.get("os"), r.get("domain")) if x)
                 out.append(f"- **{label}** {ip}{(' · ' + extra) if extra else ''}".rstrip())
             out.append("")
